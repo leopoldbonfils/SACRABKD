@@ -42,6 +42,11 @@ const resolveTestDbUrl = () => {
   const prodDb = prodUrl.pathname.slice(1);
   const u = new URL(prodUrl.toString());
   u.pathname = '/' + TEST_DB_NAME;
+  // Optional: run through a restricted DB role (least-privilege verification, ISS-039)
+  if (process.env.TEST_DB_USER) {
+    u.username = encodeURIComponent(process.env.TEST_DB_USER);
+    u.password = encodeURIComponent(process.env.TEST_DB_PASSWORD || '');
+  }
   if (u.pathname.slice(1) === prodDb) throw new Error('Refusing to run: test DB equals the application DB');
   return u.toString();
 };
@@ -128,21 +133,30 @@ test('Authentication & login validation', { skip: SKIP }, async (t) => {
     assert.equal(r.status, 500);
     assert.match(r.json.message, /WHERE parameter "email" has invalid "undefined" value/);
   });
-  await t.test('[KNOWN BUG ISS-012] register empty body → 500 (should be 400)', async () => {
+  // Phase 1 (ISS-001): registration now validates its input. Was: 500 with a raw Sequelize message.
+  await t.test('[FIXED Phase 1 — ISS-001/012] register empty body → 400 validation error', async () => {
     const r = await api('POST', '/api/auth/register', { body: {} });
-    assert.equal(r.status, 500);
+    assert.equal(r.status, 400);
+    assert.equal(r.json.message, 'Name is required');
   });
-  await t.test('[KNOWN BUG ISS-003/029] forgot-password reveals unknown email with 404', async () => {
+  // Phase 1 (ISS-003/029): was 404 "User not found with this email" (account enumeration).
+  await t.test('[FIXED Phase 1 — ISS-003/029] forgot-password gives the same generic 200 for unknown emails, no token', async () => {
     const r = await api('POST', '/api/auth/forgot-password', { body: { email: 'nobody@example.invalid' } });
-    assert.equal(r.status, 404);
-    assert.equal(r.json.message, 'User not found with this email');
+    assert.equal(r.status, 200);
+    assert.match(r.json.message, /If an account exists/);
+    assert.equal(r.json.token, undefined);
   });
-  await t.test('[KNOWN BUG ISS-011a] no rate limiting: 10 rapid failed logins all 401, none 429', async () => {
+  // Phase 1 (ISS-011a): was "10 rapid failed logins all 401, none 429".
+  // Two failed logins above already count toward the limit of 10 failed attempts per 15 minutes.
+  await t.test('[FIXED Phase 1 — ISS-011a] repeated failed logins are throttled with 429', async () => {
     const codes = [];
     for (let i = 0; i < 10; i++) {
       codes.push((await api('POST', '/api/auth/login', { body: { email: 'nobody@example.invalid', password: 'x' } })).status);
     }
-    assert.deepEqual([...new Set(codes)], [401]);
+    assert.ok(codes.includes(401), 'first attempts still answer 401');
+    assert.equal(codes[codes.length - 1], 429, 'later attempts are rejected with 429');
+    const first429 = codes.indexOf(429);
+    assert.ok(codes.slice(first429).every((c) => c === 429), 'once limited, stays limited');
   });
 });
 

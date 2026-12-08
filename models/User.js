@@ -63,7 +63,26 @@ const User = sequelize.define('User', {
     allowNull: true
   }
 }, {
-  timestamps: true // adds createdAt and updatedAt columns
+  timestamps: true, // adds createdAt and updatedAt columns
+
+  // Security (ISS-006): secrets are never loaded by default.
+  defaultScope: {
+    attributes: { exclude: ['password', 'resetPasswordToken', 'resetPasswordExpire'] }
+  },
+  scopes: {
+    // Only for handlers that genuinely need the hash: login, change-password, reset-password.
+    // Using a named scope replaces the default scope, so all columns are selected.
+    withSecrets: {}
+  }
 });
+
+// Defence in depth (ISS-006): even if a secret field was loaded or just set (e.g. right
+// after create/update), it is never serialised into an API response.
+const SENSITIVE_FIELDS = ['password', 'resetPasswordToken', 'resetPasswordExpire'];
+User.prototype.toJSON = function toJSON() {
+  const values = { ...this.get({ plain: true }) };
+  for (const f of SENSITIVE_FIELDS) delete values[f];
+  return values;
+};
 
 module.exports = User;

@@ -3,15 +3,42 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { Op } = require('sequelize');
 const User = require('../models/User');
+const {
+  getJwtSecret,
+  getJwtExpiresIn,
+  JWT_ALGORITHM,
+  validatePassword,
+  BCRYPT_ROUNDS,
+  getAdminPublicUrl,
+} = require('../config/security');
+const { PUBLIC_DEFAULT_ROLE, PUBLIC_DEFAULT_STATUS } = require('../utils/roles');
+const { isValidEmail, isNonEmptyString } = require('../utils/pick');
+const { sendEmail, maskEmail } = require('../utils/mailer');
 
-// Helper function to sign JWT tokens
-const generateToken = (id) => {
-  return jwt.sign(
-    { id }, 
-    process.env.JWT_SECRET || 'sacra_jwt_secret_key_2026_super_secure', 
-    { expiresIn: '30d' }
-  );
+const RESET_TOKEN_TTL_MINUTES = 30;
+const GENERIC_RESET_RESPONSE = {
+  message: 'If an account exists for that email address, a password reset link has been sent.',
 };
+
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+// Helper function to sign JWT tokens (ISS-004: no hardcoded fallback secret)
+const generateToken = (id) => {
+  return jwt.sign({ id }, getJwtSecret(), { expiresIn: getJwtExpiresIn(), algorithm: JWT_ALGORITHM });
+};
+
+const publicUser = (user) => ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  membershipStatus: user.membershipStatus,
+  university: user.university,
+  department: user.department,
+  studyYear: user.studyYear,
+  initials: user.initials,
+  avatarBg: user.avatarBg
+});
 
 // @desc    Auth user & get token
 // @route   POST /api/auth/login
@@ -20,7 +47,8 @@ exports.login = async (req, res) => {
   const { email, password } = req.body;
 
   try {
-    const user = await User.findOne({ where: { email } });
+    // ISS-006: the password hash is only loaded here, where it is genuinely needed.
+    const user = await User.scope('withSecrets').findOne({ where: { email } });
 
     if (!user) {
       return res.status(401).json({ message: 'Invalid email or password' });
@@ -37,18 +65,7 @@ exports.login = async (req, res) => {
     }
 
     res.json({
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        membershipStatus: user.membershipStatus,
-        university: user.university,
-        department: user.department,
-        studyYear: user.studyYear,
-        initials: user.initials,
-        avatarBg: user.avatarBg
-      },
+      user: publicUser(user),
       token: generateToken(user.id)
     });
   } catch (error) {
@@ -56,66 +73,103 @@ exports.login = async (req, res) => {
   }
 };
 
-// @desc    Send password reset email (mocked)
-// @route   POST /api/auth/forgot-password
-// @access  Public
-exports.forgotPassword = async (req, res) => {
-  const { email } = req.body;
-
-  try {
-    const user = await User.findOne({ where: { email } });
-
-    if (!user) {
-      return res.status(404).json({ message: 'User not found with this email' });
-    }
-
-    // Generate reset token
-    const resetToken = crypto.randomBytes(20).toString('hex');
-    const resetPasswordToken = crypto.createHash('sha256').update(resetToken).digest('hex');
-    const resetPasswordExpire = Date.now() + 10 * 60 * 1000; // 10 minutes
-
-    user.resetPasswordToken = resetPasswordToken;
-    user.resetPasswordExpire = resetPasswordExpire;
-    await user.save();
-
-    console.log(`[PASSWORD RESET MOCK EMAIL] To: ${email} | Token: ${resetToken}`);
-
-    res.json({ message: 'Password reset link simulated and logged in server terminal.', token: resetToken });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
+/**
+ * Does the actual reset work after the HTTP response has been sent, so that the response
+ * (content and timing) is the same whether or not the account exists (ISS-003 / ISS-029).
+ */
+const processResetRequest = async (email) => {
+  const { url: adminUrl, reason } = getAdminPublicUrl();
+  if (!adminUrl) {
+    // Fail safely: never send a broken or localhost link.
+    console.error(`[password-reset] configuration error: ${reason}. No reset email was sent.`);
+    return;
   }
+
+  const user = await User.scope('withSecrets').findOne({ where: { email } });
+  if (!user || user.membershipStatus === 'banned') return;
+
+  const resetToken = crypto.randomBytes(32).toString('hex');
+  user.resetPasswordToken = sha256(resetToken); // only the hash is stored
+  user.resetPasswordExpire = new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000);
+  await user.save();
+
+  const link = `${adminUrl}/reset-password?token=${resetToken}`;
+  try {
+    await sendEmail({
+      to: user.email,
+      toName: user.name,
+      subject: 'Reset your SACRA password',
+      htmlContent: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #1e293b;">
+          <h2 style="color: #1d4ed8;">Password reset request</h2>
+          <p>We received a request to reset the password for your SACRA account.</p>
+          <p><a href="${link}" style="display:inline-block;background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;">Reset password</a></p>
+          <p style="color:#64748b;font-size:13px;">This link expires in ${RESET_TOKEN_TTL_MINUTES} minutes and can be used once.
+          If you did not request it, you can ignore this email; your password will not change.</p>
+        </div>`,
+      textContent: `We received a request to reset your SACRA password.\n\nOpen this link to choose a new password (valid for ${RESET_TOKEN_TTL_MINUTES} minutes, single use):\n${link}\n\nIf you did not request this, ignore this email.`
+    });
+  } catch (err) {
+    // Do not leave a usable token behind if the email could not be delivered.
+    await User.update({ resetPasswordToken: null, resetPasswordExpire: null }, { where: { id: user.id } });
+    console.error(`[password-reset] email to ${maskEmail(user.email)} could not be sent (${err.constructor.name}: ${err.message}).`);
+  }
+};
+
+// @desc    Request a password reset email
+// @route   POST /api/auth/forgot-password
+// @access  Public (rate limited)
+exports.forgotPassword = async (req, res) => {
+  const { email } = req.body || {};
+
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ message: 'A valid email address is required' });
+  }
+
+  // Same response for existing and unknown accounts; the token is NEVER returned.
+  res.json(GENERIC_RESET_RESPONSE);
+
+  setImmediate(() => {
+    processResetRequest(email).catch((err) => {
+      console.error(`[password-reset] request processing failed (${err.constructor.name}).`);
+    });
+  });
 };
 
 // @desc    Reset password using token
 // @route   POST /api/auth/reset-password
-// @access  Public
+// @access  Public (rate limited)
 exports.resetPassword = async (req, res) => {
-  const { token, password } = req.body;
+  const { token, password } = req.body || {};
+  const INVALID = { message: 'Invalid or expired password reset token' };
+
+  if (typeof token !== 'string' || !/^[a-f0-9]{40,128}$/.test(token)) {
+    return res.status(400).json(INVALID);
+  }
+  const passwordError = validatePassword(password);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
+  }
 
   try {
-    const resetPasswordToken = crypto.createHash('sha256').update(token).digest('hex');
-
+    const tokenHash = sha256(token);
     const user = await User.findOne({
-      where: {
-        resetPasswordToken,
-        resetPasswordExpire: { [Op.gt]: Date.now() }
-      }
+      where: { resetPasswordToken: tokenHash, resetPasswordExpire: { [Op.gt]: new Date() } }
     });
+    if (!user) return res.status(400).json(INVALID);
 
-    if (!user) {
-      return res.status(400).json({ message: 'Invalid or expired password reset token' });
-    }
-
-    // Hash new password
-    const salt = await bcrypt.genSalt(10);
-    user.password = await bcrypt.hash(password, salt);
-    user.resetPasswordToken = null;
-    user.resetPasswordExpire = null;
-    await user.save();
+    const hashed = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    // Atomic single use: only succeeds if the token is still the stored one.
+    const [updated] = await User.update(
+      { password: hashed, resetPasswordToken: null, resetPasswordExpire: null },
+      { where: { id: user.id, resetPasswordToken: tokenHash } }
+    );
+    if (updated !== 1) return res.status(400).json(INVALID);
 
     res.json({ message: 'Password reset successful' });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error(`[password-reset] reset failed (${error.constructor.name}).`);
+    res.status(500).json({ message: 'Password reset failed. Please try again.' });
   }
 };
 
@@ -145,6 +199,7 @@ exports.updateProfile = async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    // Explicit allow-list: role, membershipStatus and password can never be changed here.
     user.name = req.body.name || user.name;
     user.email = req.body.email || user.email;
     user.university = req.body.university !== undefined ? req.body.university : user.university;
@@ -155,18 +210,7 @@ exports.updateProfile = async (req, res) => {
 
     await user.save();
 
-    res.json({
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      membershipStatus: user.membershipStatus,
-      university: user.university,
-      department: user.department,
-      studyYear: user.studyYear,
-      initials: user.initials,
-      avatarBg: user.avatarBg
-    });
+    res.json(publicUser(user));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -176,10 +220,18 @@ exports.updateProfile = async (req, res) => {
 // @route   PUT /api/auth/change-password
 // @access  Private
 exports.changePassword = async (req, res) => {
-  const { currentPassword, newPassword } = req.body;
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+    return res.status(400).json({ message: 'Current password is required' });
+  }
+  const passwordError = validatePassword(newPassword);
+  if (passwordError) {
+    return res.status(400).json({ message: passwordError });
+  }
 
   try {
-    const user = await User.findByPk(req.user.id);
+    const user = await User.scope('withSecrets').findByPk(req.user.id);
 
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
@@ -191,8 +243,7 @@ exports.changePassword = async (req, res) => {
       return res.status(400).json({ message: 'Current password is incorrect' });
     }
 
-    const salt = await bcrypt.genSalt(10);
-    user.password = await bcrypt.hash(newPassword, salt);
+    user.password = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
     await user.save();
 
     res.json({ message: 'Password updated successfully' });
@@ -201,11 +252,17 @@ exports.changePassword = async (req, res) => {
   }
 };
 
-// @desc    Register a new user
+// @desc    Register a new (unprivileged) user
 // @route   POST /api/auth/register
-// @access  Public
+// @access  Public (rate limited)
 exports.register = async (req, res) => {
-  const { name, email, password, role, university, department, studyYear } = req.body;
+  // ISS-001: only these fields are accepted; any client-supplied role or status is ignored.
+  const { name, email, password, university, department, studyYear } = req.body || {};
+
+  if (!isNonEmptyString(name)) return res.status(400).json({ message: 'Name is required' });
+  if (!isValidEmail(email)) return res.status(400).json({ message: 'A valid email address is required' });
+  const passwordError = validatePassword(password);
+  if (passwordError) return res.status(400).json({ message: passwordError });
 
   try {
     const userExists = await User.findOne({ where: { email } });
@@ -214,15 +271,14 @@ exports.register = async (req, res) => {
       return res.status(400).json({ message: 'User already exists' });
     }
 
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
+    const hashedPassword = await bcrypt.hash(password, BCRYPT_ROUNDS);
 
     const user = await User.create({
-      name,
+      name: name.trim(),
       email,
       password: hashedPassword,
-      role: role || 'editor',
-      membershipStatus: 'active',
+      role: PUBLIC_DEFAULT_ROLE,             // always assigned by the server
+      membershipStatus: PUBLIC_DEFAULT_STATUS, // staff must approve
       university,
       department,
       studyYear,

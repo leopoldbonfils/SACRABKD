@@ -1,5 +1,9 @@
 const { Op } = require('sequelize');
 const News = require('../models/News');
+const { pick } = require('../utils/pick');
+
+// ISS-007: fields editors may change on an article (id/timestamps are never client-writable)
+const UPDATABLE_FIELDS = ['title', 'sub', 'content', 'category', 'author', 'status', 'thumb', 'slug', 'seoTitle', 'metaDesc'];
 
 // @desc    Get all news articles (with search, filter, sort)
 // @route   GET /api/news
@@ -100,7 +104,7 @@ exports.update = async (req, res) => {
       return res.status(404).json({ message: 'News article not found' });
     }
 
-    await article.update(req.body);
+    await article.update(pick(req.body, UPDATABLE_FIELDS));
     res.json(article);
   } catch (error) {
     res.status(500).json({ message: error.message });

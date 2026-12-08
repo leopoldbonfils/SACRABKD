@@ -1,5 +1,9 @@
 const { Op } = require('sequelize');
 const Video = require('../models/Video');
+const { pick } = require('../utils/pick');
+
+// ISS-007: fields editors may change on a video (id/timestamps are never client-writable)
+const UPDATABLE_FIELDS = ['title', 'description', 'url', 'category'];
 
 // @desc    Get all videos
 // @route   GET /api/videos
@@ -78,7 +82,7 @@ exports.update = async (req, res) => {
       return res.status(404).json({ message: 'Video not found' });
     }
 
-    await video.update(req.body);
+    await video.update(pick(req.body, UPDATABLE_FIELDS));
     res.json(video);
   } catch (error) {
     res.status(500).json({ message: error.message });

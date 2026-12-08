@@ -1,5 +1,9 @@
 const { Op } = require('sequelize');
 const Research = require('../models/Research');
+const { pick } = require('../utils/pick');
+
+// ISS-007: fields editors may change on a research item (id/timestamps are never client-writable)
+const UPDATABLE_FIELDS = ['title', 'description', 'investigator', 'status', 'progress', 'authors', 'journal', 'date', 'url', 'tag', 'specialty', 'type'];
 
 // @desc    Get all research items
 // @route   GET /api/research
@@ -96,7 +100,7 @@ exports.update = async (req, res) => {
       return res.status(404).json({ message: 'Research item not found' });
     }
 
-    await item.update(req.body);
+    await item.update(pick(req.body, UPDATABLE_FIELDS));
     res.json(item);
   } catch (error) {
     res.status(500).json({ message: error.message });

@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { getJwtSecret, JWT_ALGORITHM } = require('../config/security');
 
 const protect = async (req, res, next) => {
   let token;
@@ -13,7 +14,8 @@ const protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'sacra_jwt_secret_key_2026_super_secure');
+    // ISS-004: no hardcoded fallback secret; only the expected algorithm is accepted.
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: [JWT_ALGORITHM] });
 
     // Find the user and attach it to request (without password)
     const user = await User.findByPk(decoded.id);

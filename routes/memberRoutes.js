@@ -2,9 +2,11 @@ const express = require('express');
 const router = express.Router();
 const memberController = require('../controllers/memberController');
 const { protect, restrictTo } = require('../middleware/auth');
+const { applyLimiter } = require('../middleware/rateLimit');
 
-// Public endpoint for prospective members to apply from user portal
-router.post('/apply', memberController.create);
+// Public endpoint for prospective members to apply from user portal.
+// ISS-002: uses the dedicated, allow-listed `apply` handler — never the staff `create` handler.
+router.post('/apply', applyLimiter, memberController.apply);
 
 // Protect all other member routes
 router.use(protect);

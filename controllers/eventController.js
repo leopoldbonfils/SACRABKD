@@ -1,5 +1,9 @@
 const { Op } = require('sequelize');
 const Event = require('../models/Event');
+const { pick } = require('../utils/pick');
+
+// ISS-007: fields editors may change on an event (id/timestamps are never client-writable)
+const UPDATABLE_FIELDS = ['title', 'description', 'date', 'location', 'category', 'status', 'videoUrl'];
 
 exports.getAll = async (req, res) => {
   const { search, tab, status } = req.query;
@@ -75,7 +79,7 @@ exports.update = async (req, res) => {
       return res.status(404).json({ message: 'Event not found' });
     }
 
-    await event.update(req.body);
+    await event.update(pick(req.body, UPDATABLE_FIELDS));
     res.json(event);
   } catch (error) {
     res.status(500).json({ message: error.message });
