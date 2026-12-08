@@ -1,3 +1,51 @@
+/* ──────────────────────────────────────────────────────────────────────────
+ * SAFETY GUARD — runs before any database module is loaded.
+ *
+ * This script is DESTRUCTIVE: it calls sequelize.sync({ force: true }), which
+ * DROPS AND RECREATES EVERY TABLE in the target database. All existing data
+ * (users, news, events, messages, ...) is permanently lost.
+ *
+ * It therefore:
+ *   1. refuses to run when NODE_ENV=production, and
+ *   2. requires the target database name to be typed back explicitly:
+ *        npm run seed -- --confirm-destroy-database=<database name>
+ * ────────────────────────────────────────────────────────────────────────── */
+require('dotenv').config();
+(() => {
+  const rawUrl = process.env.DATABASE_URL || 'postgres://postgres:postgres@localhost:5432/sacra';
+  let target;
+  try {
+    const u = new URL(rawUrl);
+    target = { db: decodeURIComponent(u.pathname.slice(1)), host: u.hostname, port: u.port || '5432' };
+  } catch {
+    target = { db: null, host: '?', port: '?' };
+  }
+
+  const flag = process.argv.find((a) => a.startsWith('--confirm-destroy-database='));
+  const confirmed = flag ? flag.slice('--confirm-destroy-database='.length) : null;
+
+  console.warn('');
+  console.warn('  ⚠  WARNING: DESTRUCTIVE OPERATION');
+  console.warn(`  ⚠  seed.js will DROP AND RECREATE ALL TABLES in database "${target.db}" on ${target.host}:${target.port}.`);
+  console.warn('  ⚠  Every existing record in that database will be permanently deleted.');
+  console.warn('');
+
+  if (process.env.NODE_ENV === 'production') {
+    console.error('  ✖ REFUSED: NODE_ENV is "production". Seeding is never allowed in production.');
+    process.exit(1);
+  }
+  if (!target.db) {
+    console.error('  ✖ REFUSED: DATABASE_URL could not be parsed.');
+    process.exit(1);
+  }
+  if (confirmed !== target.db) {
+    console.error('  ✖ REFUSED: explicit confirmation missing or does not match the target database.');
+    console.error(`    To proceed (after taking a backup), run:  npm run seed -- --confirm-destroy-database=${target.db}`);
+    process.exit(1);
+  }
+  console.warn(`  ✔ Confirmation matches "${target.db}". Proceeding with destructive seed...`);
+})();
+
 const bcrypt = require('bcryptjs');
 const { Client } = require('pg');
 const { connectDB, sequelize } = require('./config/db');

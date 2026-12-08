@@ -24,10 +24,11 @@ This is the Node.js / Express backend service for the Students Anesthetic Collab
    npm install
    ```
 
-3. **Initialize Database**:
+3. **Initialize Database** (⚠ destructive — drops and recreates every table in the target database):
    ```bash
-   npm run seed
+   npm run seed -- --confirm-destroy-database=<database name from DATABASE_URL>
    ```
+   The seed refuses to run without this confirmation, or when `NODE_ENV=production`.
 
 4. **Run Server**:
    ```bash
